@@ -64,6 +64,12 @@ SCAN = 200                                                 # ek baar me kitne me
 BOT_TOKEN = os.getenv("BOT_TOKEN")        # optional: phone par asli notification ke liye
 NOTIFY_USER_ID = os.getenv("NOTIFY_USER_ID")  # optional: aapka Telegram user id
 
+# Duplicate hatana: new channel me same file ke ek se zyada message ho to sabse purana rakh ke baaki delete.
+# Iske liye accounts new channel me admin hone chahiye (delete messages ka haq).
+DEDUP = os.getenv("DEDUP", "1") != "0"                       # 0 = band
+DEDUP_EVERY = int(os.getenv("DEDUP_EVERY", "600"))            # har kitne second me naye messages check
+DEDUP_DRY_RUN = os.getenv("DEDUP_DRY_RUN", "0") == "1"        # 1 = sirf ginti dikhao, delete mat karo
+
 TAG = "CHANNEL_COPY_PROGRESS"   # Saved Messages me progress wale message ki pehchaan
 
 
@@ -87,17 +93,81 @@ def media_uid(m):
     return None
 
 
-async def existing_in_new(app):
-    """New channel me pehle se maujood audio/video ki unique ids."""
-    uids = set()
-    n = 0
+async def scan_new(app, seen, stop_id=0):
+    """New channel scan (naye se purane). seen = {file_unique_id: jo message rakhna hai}.
+
+    Same file ke ek se zyada message mile to SABSE PURANA rakha jaata hai, baaki duplicate
+    list me aate hain. stop_id se purane messages dobara nahi dekhe jaate.
+    Return: (duplicate message ids, sabse naya message id)
+    """
+    dups, n, top = [], 0, stop_id
     async for m in app.get_chat_history(NEW_CHANNEL):
+        if m.id <= stop_id:
+            break
         n += 1
+        top = max(top, m.id)
         if wanted(m):
-            uids.add(media_uid(m))
+            uid = media_uid(m)
+            keep = seen.get(uid)
+            if keep is None:
+                seen[uid] = m.id
+            elif keep == m.id:
+                pass                       # wahi message dobara dikha
+            elif keep < m.id:
+                dups.append(m.id)          # pehle wala purana hai, ye naya duplicate hai
+            else:
+                dups.append(keep)          # ye message purana hai, pehle wala duplicate tha
+                seen[uid] = m.id
         if n % 2000 == 0:
-            log(f"  New channel scan: {n} messages dekhe, {len(uids)} files mili...")
-    return uids
+            log(f"  New channel scan: {n} messages dekhe, {len(seen)} unique files, {len(dups)} duplicate...")
+    return dups, top
+
+
+async def delete_dups(apps, ids):
+    """Duplicate messages delete (sab accounts milke, 100-100 ke chunk me)."""
+    if not ids:
+        return
+    if DEDUP_DRY_RUN:
+        log(f"[DRY RUN] {len(ids)} duplicate delete hote. Kuch delete nahi kiya.")
+        return
+    chunks = [ids[i:i + 100] for i in range(0, len(ids), 100)]
+    done = 0
+
+    async def run_one(app, mine):
+        nonlocal done
+        for c in mine:
+            await flood_safe(lambda: app.delete_messages(NEW_CHANNEL, c))
+            done += len(c)
+            if (done // 100) % 50 == 0:
+                log(f"  Duplicate delete: {done}/{len(ids)}")
+            await asyncio.sleep(1)
+
+    await asyncio.gather(*(run_one(a, chunks[i::len(apps)]) for i, a in enumerate(apps)))
+    log(f"Duplicate delete ho gaye: {done}")
+
+
+async def dedupe_once(apps, seen, state):
+    dups, top = await scan_new(apps[0], seen, state["stop"])
+    if dups:
+        log(f"{len(dups)} naye duplicate mile, delete kar raha hoon...")
+        await delete_dups(apps, dups)
+    state["stop"] = max(state["stop"], top)
+
+
+async def dedupe_loop(apps, seen, state, first_dups):
+    """Pehle start me mile duplicate delete, phir har DEDUP_EVERY second me naye messages check."""
+    try:
+        await delete_dups(apps, first_dups)
+    except Exception as e:
+        log(f"Dedupe (start) error: {e!r}")
+    while True:
+        await asyncio.sleep(DEDUP_EVERY)
+        try:
+            await dedupe_once(apps, seen, state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log(f"Dedupe error (agle round me dobara try hoga): {e!r}")
 
 
 class Progress:
@@ -270,11 +340,14 @@ async def run():
         await asyncio.gather(*(warm(a) for a in apps))
         log(f"{total} account(s) login ho gaye.")
 
-        existing = set()
+        existing, seen, first_dups = set(), {}, []
+        state = {"stop": 0}
         if os.getenv("SKIP_EXISTING", "1") != "0":
             log("New channel me pehle se maujood files check ho rahi hain...")
-            existing = await existing_in_new(apps[0])
-            log(f"New channel me pehle se {len(existing)} audio/video hain, ye skip hongi.")
+            first_dups, state["stop"] = await scan_new(apps[0], seen, 0)
+            existing = set(seen)
+            log(f"New channel me pehle se {len(existing)} unique audio/video hain, ye skip hongi. "
+                f"Duplicate mile: {len(first_dups)}")
 
         top = None
         async for m in apps[0].get_chat_history(OLD_CHANNEL, limit=1):
@@ -287,10 +360,21 @@ async def run():
         log(msg)
         await notify(apps[0], msg)
 
+        dedup_task = asyncio.create_task(dedupe_loop(apps, seen, state, first_dups)) if DEDUP else None
         results = await asyncio.gather(
             *(worker(i, total, a, top, existing, apps[0]) for i, a in enumerate(apps)),
             return_exceptions=True,
         )
+        if dedup_task:
+            dedup_task.cancel()
+            try:
+                await dedup_task
+            except asyncio.CancelledError:
+                pass
+            try:
+                await dedupe_once(apps, seen, state)      # aakhri baar check
+            except Exception as e:
+                log(f"Dedupe (aakhri) error: {e!r}")
         errors = [r for r in results if isinstance(r, Exception)]
         if errors:
             raise errors[0]
