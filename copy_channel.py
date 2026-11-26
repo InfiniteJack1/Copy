@@ -169,13 +169,18 @@ async def notify(app, text):
             log(f"Bot notify fail: {e}")
 
 
-async def copy_batch(app, ids):
-    """Server-side copy (drop_author=True => 'Forwarded from' nahi dikhta), ek baar me 100 tak."""
+async def copy_batch(app, ids, rids):
+    """Server-side copy (drop_author=True => 'Forwarded from' nahi dikhta), ek baar me 100 tak.
+
+    rids = random_id ki list, jo ek chunk ke liye EK BAAR banti hai aur retry par wahi dobara
+    bheji jaati hai. Telegram same random_id wala forward dobara nahi karta, isliye 500 error
+    ke baad retry karne par duplicate nahi banta.
+    """
     await app.invoke(
         raw.functions.messages.ForwardMessages(
             from_peer=await app.resolve_peer(OLD_CHANNEL),
             id=ids,
-            random_id=[random.getrandbits(63) for _ in ids],
+            random_id=rids,
             to_peer=await app.resolve_peer(NEW_CHANNEL),
             drop_author=True,
         )
@@ -233,7 +238,8 @@ async def worker(i, total, app, top, existing, notifier):
                     pending.append(m.id)
             while pending:
                 chunk, pending = pending[:BATCH], pending[BATCH:]
-                await flood_safe(lambda: copy_batch(app, chunk))
+                rids = [random.getrandbits(63) for _ in chunk]   # retry me wahi rahengi
+                await flood_safe(lambda: copy_batch(app, chunk, rids))
                 copied += len(chunk)
                 await asyncio.sleep(DELAY)
             await progress.save(hi, copied)
